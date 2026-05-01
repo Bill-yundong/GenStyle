@@ -1,1 +1,5 @@
-node_modules
+# 依赖
+node_modules/
+
+# Next.js 编译输出
+.next/
