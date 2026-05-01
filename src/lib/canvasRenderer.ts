@@ -8,12 +8,21 @@ interface RenderContext {
   dpr: number;
 }
 
+interface LoadedImage {
+  image: HTMLImageElement;
+  loaded: boolean;
+  error: boolean;
+}
+
 export class CanvasRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private layers: DesignLayer[] = [];
   private dpr: number;
   private renderCallbacks: Set<() => void> = new Set();
+  private imageCache: Map<string, LoadedImage> = new Map();
+  private pendingRender: boolean = false;
+  private imageLoadCallbacks: Set<() => void> = new Set();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -42,6 +51,81 @@ export class CanvasRenderer {
   setLayers(layers: DesignLayer[]): void {
     this.layers = [...layers];
     this.requestRender();
+  }
+
+  preloadImages(layers: DesignLayer[]): Promise<void> {
+    const imageUrls = this.extractImageUrls(layers);
+    
+    if (imageUrls.length === 0) {
+      return Promise.resolve();
+    }
+
+    const promises = imageUrls.map(url => this.loadImage(url));
+    return Promise.all(promises).then(() => {});
+  }
+
+  private extractImageUrls(layers: DesignLayer[]): string[] {
+    const urls: string[] = [];
+    
+    const extractFromLayers = (layerList: DesignLayer[]): void => {
+      for (const layer of layerList) {
+        if (layer.style.image?.src) {
+          urls.push(layer.style.image.src);
+        }
+        if (layer.children) {
+          extractFromLayers(layer.children);
+        }
+      }
+    };
+
+    extractFromLayers(layers);
+    return [...new Set(urls)];
+  }
+
+  private loadImage(url: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const cached = this.imageCache.get(url);
+      
+      if (cached?.loaded) {
+        resolve(cached.image);
+        return;
+      }
+      
+      if (cached?.error) {
+        reject(new Error(`Failed to load image: ${url}`));
+        return;
+      }
+
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      
+      img.onload = () => {
+        this.imageCache.set(url, { image: img, loaded: true, error: false });
+        this.notifyImageLoadComplete();
+        resolve(img);
+      };
+      
+      img.onerror = () => {
+        this.imageCache.set(url, { image: img, loaded: false, error: true });
+        this.notifyImageLoadComplete();
+        reject(new Error(`Failed to load image: ${url}`));
+      };
+      
+      img.src = url;
+    });
+  }
+
+  onImagesLoaded(callback: () => void): () => void {
+    this.imageLoadCallbacks.add(callback);
+    return () => this.imageLoadCallbacks.delete(callback);
+  }
+
+  private notifyImageLoadComplete(): void {
+    this.imageLoadCallbacks.forEach(cb => cb());
+  }
+
+  clearImageCache(): void {
+    this.imageCache.clear();
   }
 
   getLayers(): DesignLayer[] {
@@ -214,65 +298,79 @@ export class CanvasRenderer {
 
   private renderImage(layer: DesignLayer): void {
     const { style } = layer;
-    if (!style.image) return;
+    if (!style.image?.src) return;
     
     const imageStyle = style.image;
+    const cached = this.imageCache.get(imageStyle.src);
     
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    if (!cached?.loaded) {
       this.ctx.save();
+      this.ctx.fillStyle = '#e5e7eb';
+      this.ctx.fillRect(layer.x, layer.y, layer.width, layer.height);
       
-      let drawX = layer.x;
-      let drawY = layer.y;
-      let drawWidth = layer.width;
-      let drawHeight = layer.height;
-      
-      const imgRatio = img.width / img.height;
-      const targetRatio = layer.width / layer.height;
-      
-      switch (imageStyle.objectFit) {
-        case 'cover':
-          if (imgRatio > targetRatio) {
-            const sourceWidth = img.height * targetRatio;
-            const sourceX = (img.width - sourceWidth) / 2;
-            this.ctx.drawImage(
-              img,
-              sourceX, 0, sourceWidth, img.height,
-              drawX, drawY, drawWidth, drawHeight
-            );
-          } else {
-            const sourceHeight = img.width / targetRatio;
-            const sourceY = (img.height - sourceHeight) / 2;
-            this.ctx.drawImage(
-              img,
-              0, sourceY, img.width, sourceHeight,
-              drawX, drawY, drawWidth, drawHeight
-            );
-          }
-          break;
-          
-        case 'contain':
-          if (imgRatio > targetRatio) {
-            drawHeight = drawWidth / imgRatio;
-            drawY = layer.y + (layer.height - drawHeight) / 2;
-          } else {
-            drawWidth = drawHeight * imgRatio;
-            drawX = layer.x + (layer.width - drawWidth) / 2;
-          }
-          this.ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
-          break;
-          
-        case 'fill':
-        default:
-          this.ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
-          break;
-      }
+      this.ctx.fillStyle = '#9ca3af';
+      this.ctx.font = '14px Arial';
+      this.ctx.textAlign = 'center';
+      this.ctx.textBaseline = 'middle';
+      this.ctx.fillText('加载中...', layer.x + layer.width / 2, layer.y + layer.height / 2);
       
       this.ctx.restore();
-    };
+      
+      if (!cached) {
+        this.loadImage(imageStyle.src)
+          .then(() => this.requestRender())
+          .catch(() => this.requestRender());
+      }
+      return;
+    }
     
-    img.src = imageStyle.src;
+    const img = cached.image;
+    
+    let drawX = layer.x;
+    let drawY = layer.y;
+    let drawWidth = layer.width;
+    let drawHeight = layer.height;
+    
+    const imgRatio = img.width / img.height;
+    const targetRatio = layer.width / layer.height;
+    
+    switch (imageStyle.objectFit) {
+      case 'cover':
+        if (imgRatio > targetRatio) {
+          const sourceWidth = img.height * targetRatio;
+          const sourceX = (img.width - sourceWidth) / 2;
+          this.ctx.drawImage(
+            img,
+            sourceX, 0, sourceWidth, img.height,
+            drawX, drawY, drawWidth, drawHeight
+          );
+        } else {
+          const sourceHeight = img.width / targetRatio;
+          const sourceY = (img.height - sourceHeight) / 2;
+          this.ctx.drawImage(
+            img,
+            0, sourceY, img.width, sourceHeight,
+            drawX, drawY, drawWidth, drawHeight
+          );
+        }
+        break;
+        
+      case 'contain':
+        if (imgRatio > targetRatio) {
+          drawHeight = drawWidth / imgRatio;
+          drawY = layer.y + (layer.height - drawHeight) / 2;
+        } else {
+          drawWidth = drawHeight * imgRatio;
+          drawX = layer.x + (layer.width - drawWidth) / 2;
+        }
+        this.ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
+        break;
+        
+      case 'fill':
+      default:
+        this.ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
+        break;
+    }
   }
 
   private roundRect(

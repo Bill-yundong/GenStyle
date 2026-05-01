@@ -27,16 +27,30 @@ export default function HomePage() {
   const [analysisResult, setAnalysisResult] = useState<string | null>(null);
   const [showAnalysis, setShowAnalysis] = useState(false);
   const [activeTab, setActiveTab] = useState<'presets' | 'colors'>('presets');
+  const [initializing, setInitializing] = useState(true);
 
   useEffect(() => {
-    if (canvasRef.current && !rendererRef.current) {
-      rendererRef.current = new CanvasRenderer(canvasRef.current);
-    }
+    const initRenderer = async () => {
+      if (canvasRef.current && !rendererRef.current) {
+        rendererRef.current = new CanvasRenderer(canvasRef.current);
+      }
 
-    if (defaultPresets.length > 0 && !selectedPreset) {
-      setSelectedPreset(defaultPresets[0]);
-      setCurrentLayers(defaultPresets[0].layers);
-    }
+      if (defaultPresets.length > 0 && !selectedPreset) {
+        const firstPreset = defaultPresets[0];
+        
+        if (rendererRef.current) {
+          await rendererRef.current.preloadImages(firstPreset.layers);
+        }
+        
+        setSelectedPreset(firstPreset);
+        setCurrentLayers(firstPreset.layers);
+        setSelectedPalette(firstPreset.colorPalette);
+      }
+
+      setInitializing(false);
+    };
+
+    initRenderer();
 
     return () => {
       rendererRef.current = null;
@@ -49,31 +63,46 @@ export default function HomePage() {
     }
   }, [currentLayers]);
 
-  const handlePresetSelect = useCallback((preset: DesignPreset) => {
-    setSelectedPreset(preset);
-    setCurrentLayers(preset.layers);
-    setSelectedPalette(preset.colorPalette);
-    setAnalysisResult(null);
-  }, []);
+  const handlePresetSelect = useCallback(async (preset: DesignPreset) => {
+    if (isLoading) return;
+    
+    setIsLoading(true);
+    try {
+      if (rendererRef.current) {
+        await rendererRef.current.preloadImages(preset.layers);
+      }
+      
+      setSelectedPreset(preset);
+      setCurrentLayers(preset.layers);
+      setSelectedPalette(preset.colorPalette);
+      setAnalysisResult(null);
+    } catch (error) {
+      console.error('Preset load failed:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [isLoading]);
 
   const handleRecolor = useCallback(async () => {
-    if (currentLayers.length === 0) return;
+    if (currentLayers.length === 0 || isLoading) return;
     
     setIsLoading(true);
     try {
       const result = ColorEngine.applyColorPalette(currentLayers, selectedPalette);
-      setCurrentLayers(result.layers);
+      setCurrentLayers([...result.layers]);
       setAnalysisResult(`已应用配色方案：${selectedPalette.name}，替换了 ${result.metadata.colorsReplaced} 个颜色，影响 ${result.metadata.layersModified} 个图层`);
       setShowAnalysis(true);
     } catch (error) {
       console.error('Recolor failed:', error);
+      setAnalysisResult('换色操作失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [currentLayers, selectedPalette]);
+  }, [currentLayers, selectedPalette, isLoading]);
 
   const handleReplaceImage = useCallback(async () => {
-    if (currentLayers.length === 0) return;
+    if (currentLayers.length === 0 || isLoading) return;
     
     setIsLoading(true);
     try {
@@ -94,18 +123,24 @@ export default function HomePage() {
         })
       );
 
-      setCurrentLayers(result.layers);
+      if (rendererRef.current) {
+        await rendererRef.current.preloadImages(result.layers);
+      }
+
+      setCurrentLayers([...result.layers]);
       setAnalysisResult(`已替换 ${result.metadata.imagesReplaced} 张图片`);
       setShowAnalysis(true);
     } catch (error) {
       console.error('Image replacement failed:', error);
+      setAnalysisResult('图片替换操作失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [currentLayers]);
+  }, [currentLayers, isLoading]);
 
   const handleOptimizeLayout = useCallback(() => {
-    if (currentLayers.length === 0) return;
+    if (currentLayers.length === 0 || isLoading) return;
     
     setIsLoading(true);
     try {
@@ -118,18 +153,20 @@ export default function HomePage() {
       };
 
       const result = layoutEngine.smartLayout(currentLayers, constraints);
-      setCurrentLayers(result.layers);
+      setCurrentLayers([...result.layers]);
       setAnalysisResult(`已使用 ${result.metadata.algorithm} 优化布局，调整了 ${result.metadata.adjustments} 个属性`);
       setShowAnalysis(true);
     } catch (error) {
       console.error('Layout optimization failed:', error);
+      setAnalysisResult('布局优化操作失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [currentLayers]);
+  }, [currentLayers, isLoading]);
 
   const handleAnalyze = useCallback(() => {
-    if (currentLayers.length === 0) return;
+    if (currentLayers.length === 0 || isLoading) return;
     
     try {
       const analysis = layerAnalyzer.analyzeDesign(currentLayers);
@@ -154,10 +191,14 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
       setShowAnalysis(true);
     } catch (error) {
       console.error('Analysis failed:', error);
+      setAnalysisResult('图层分析操作失败，请重试');
+      setShowAnalysis(true);
     }
-  }, [currentLayers]);
+  }, [currentLayers, isLoading]);
 
   const handleGenerateText = useCallback(async () => {
+    if (isLoading) return;
+    
     setIsLoading(true);
     try {
       const response = await aigcService.generateContent({
@@ -186,19 +227,28 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
             return layer;
           });
           
-          setCurrentLayers(newLayers);
+          setCurrentLayers([...newLayers]);
           setAnalysisResult(`AI 生成文案：${response.data}`);
           setShowAnalysis(true);
+        } else {
+          setAnalysisResult('当前设计中没有文本图层可替换');
+          setShowAnalysis(true);
         }
+      } else {
+        throw new Error('AI 服务返回失败');
       }
     } catch (error) {
       console.error('Text generation failed:', error);
+      setAnalysisResult('AI 文案生成失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [currentLayers]);
+  }, [currentLayers, isLoading]);
 
   const handleGenerateImage = useCallback(async () => {
+    if (isLoading) return;
+    
     setIsLoading(true);
     try {
       const response = await aigcService.generateContent({
@@ -226,27 +276,38 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
             }
             return layer;
           });
+
+          if (rendererRef.current) {
+            await rendererRef.current.preloadImages(newLayers);
+          }
           
-          setCurrentLayers(newLayers);
+          setCurrentLayers([...newLayers]);
           setAnalysisResult('AI 图片已生成并应用');
           setShowAnalysis(true);
+        } else {
+          setAnalysisResult('当前设计中没有图片图层可替换');
+          setShowAnalysis(true);
         }
+      } else {
+        throw new Error('AI 服务返回失败');
       }
     } catch (error) {
       console.error('Image generation failed:', error);
+      setAnalysisResult('AI 配图生成失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [currentLayers]);
+  }, [currentLayers, isLoading]);
 
   const handleSave = useCallback(() => {
-    if (!selectedPreset) return;
+    if (!selectedPreset || isLoading) return;
     
     setIsLoading(true);
     try {
       const updatedPreset: DesignPreset = {
         ...selectedPreset,
-        layers: currentLayers,
+        layers: [...currentLayers],
         colorPalette: selectedPalette,
         updatedAt: Date.now(),
         version: selectedPreset.version + 1
@@ -259,31 +320,34 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
       setShowAnalysis(true);
     } catch (error) {
       console.error('Save failed:', error);
+      setAnalysisResult('保存操作失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, [selectedPreset, currentLayers, selectedPalette]);
+  }, [selectedPreset, currentLayers, selectedPalette, isLoading]);
 
-  const handleExport = useCallback(() => {
-    if (!rendererRef.current) return;
+  const handleExport = useCallback(async () => {
+    if (!rendererRef.current || isLoading) return;
     
     setIsLoading(true);
     try {
-      rendererRef.current.exportToPNG().then(dataUrl => {
-        const link = document.createElement('a');
-        link.download = `genstyle-${Date.now()}.png`;
-        link.href = dataUrl;
-        link.click();
-        
-        setAnalysisResult('设计已导出为 PNG');
-        setShowAnalysis(true);
-      });
+      const dataUrl = await rendererRef.current.exportToPNG();
+      const link = document.createElement('a');
+      link.download = `genstyle-${Date.now()}.png`;
+      link.href = dataUrl;
+      link.click();
+      
+      setAnalysisResult('设计已导出为 PNG');
+      setShowAnalysis(true);
     } catch (error) {
       console.error('Export failed:', error);
+      setAnalysisResult('导出操作失败，请重试');
+      setShowAnalysis(true);
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [isLoading]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-50 to-gray-100">
@@ -302,7 +366,7 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
           </div>
           
           <div className="flex items-center gap-4">
-            {isLoading && (
+            {(isLoading || initializing) && (
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -312,7 +376,7 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                 </svg>
-                处理中...
+                {initializing ? '初始化中...' : '处理中...'}
               </motion.div>
             )}
           </div>
@@ -432,14 +496,30 @@ ${suggestions.length > 0 ? suggestions.map((s, i) => `${i + 1}. ${s}`).join('\n'
                       initial={{ opacity: 0 }}
                       animate={{ opacity: 1 }}
                       exit={{ opacity: 0 }}
-                      className="absolute inset-0 bg-white/80 flex items-center justify-center"
+                      className="absolute inset-0 bg-white/80 flex items-center justify-center backdrop-blur-sm"
                     >
                       <div className="flex flex-col items-center gap-3">
-                        <svg className="animate-spin w-8 h-8 text-primary-600" fill="none" viewBox="0 0 24 24">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                        </svg>
-                        <span className="text-sm text-gray-600">正在处理...</span>
+                        <div className="relative">
+                          <svg className="w-12 h-12 text-primary-600" viewBox="0 0 24 24" fill="none">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                            <path 
+                              className="opacity-75" 
+                              fill="currentColor" 
+                              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                            >
+                              <animateTransform
+                                attributeName="transform"
+                                type="rotate"
+                                from="0 12 12"
+                                to="360 12 12"
+                                dur="1s"
+                                repeatCount="indefinite"
+                              />
+                            </path>
+                          </svg>
+                        </div>
+                        <span className="text-sm font-medium text-gray-700">正在处理...</span>
+                        <span className="text-xs text-gray-400">请稍候</span>
                       </div>
                     </motion.div>
                   )}
